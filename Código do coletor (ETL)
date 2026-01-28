@@ -1,0 +1,233 @@
+# pncp_fetch.py
+import json
+import time
+import sqlite3
+from dataclasses import dataclass
+from datetime import datetime
+from zoneinfo import ZoneInfo
+from typing import Any, Dict, Iterable, Optional
+
+import requests
+
+BASE_URL = "https://pncp.gov.br/api/consulta"
+ENDPOINT = "/v1/contratacoes/proposta"
+
+TZ = ZoneInfo("America/Fortaleza")
+
+@dataclass(frozen=True)
+class Filtros:
+    uf: str = "CE"
+    codigo_municipio_ibge: str = "2305233"  # Horizonte/CE
+    tamanho_pagina: int = 500
+
+def yyyymmdd_now() -> str:
+    # O endpoint usa AAAAMMDD (ver manual) :contentReference[oaicite:7]{index=7}
+    return datetime.now(TZ).strftime("%Y%m%d")
+
+def get_session() -> requests.Session:
+    s = requests.Session()
+    s.headers.update({
+        "Accept": "application/json",
+        "User-Agent": "pncp-horizonte-bot/1.0 (contato: sua-ti@seu-dominio.gov.br)",
+    })
+    return s
+
+def fetch_page(session: requests.Session, data_final: str, pagina: int, filtros: Filtros) -> Dict[str, Any]:
+    params = {
+        "dataFinal": data_final,
+        "uf": filtros.uf,
+        "codigoMunicipioIbge": filtros.codigo_municipio_ibge,
+        "pagina": pagina,
+        "tamanhoPagina": filtros.tamanho_pagina,
+    }
+
+    # Nota: o manual mostra "codigoModalidadeContratacao" na tabela,
+    # mas o texto diz "opcionalmente". Se sua instância exigir, você pode:
+    # (a) tentar sem; (b) em caso de 400, iterar modalidades.
+    url = f"{BASE_URL}{ENDPOINT}"
+    r = session.get(url, params=params, timeout=30)
+    r.raise_for_status()
+    return r.json()
+
+def iter_contratacoes(session: requests.Session, filtros: Filtros) -> Iterable[Dict[str, Any]]:
+    data_final = yyyymmdd_now()
+    pagina = 1
+
+    while True:
+        payload = fetch_page(session, data_final, pagina, filtros)
+
+        data = payload.get("data", []) or []
+        for item in data:
+            yield item
+
+        total_paginas = payload.get("totalPaginas")
+        if not total_paginas:
+            # Sem totalPaginas => acabou (ou resposta fora do padrão)
+            break
+
+        if pagina >= int(total_paginas):
+            break
+
+        pagina += 1
+        time.sleep(0.25)  # rate-limit educado
+
+def ensure_db(conn: sqlite3.Connection) -> None:
+    conn.execute("""
+    CREATE TABLE IF NOT EXISTS contratacoes (
+        numeroControlePNCP TEXT PRIMARY KEY,
+        anoCompra INTEGER,
+        numeroCompra TEXT,
+        processo TEXT,
+        objetoCompra TEXT,
+        informacaoComplementar TEXT,
+        modalidadeNome TEXT,
+        instrumentoConvocatorioNome TEXT,
+        situacaoCompraId INTEGER,
+        valorTotalEstimado REAL,
+        dataAberturaProposta TEXT,
+        dataEncerramentoProposta TEXT,
+        dataPublicacaoPncp TEXT,
+        dataAtualizacao TEXT,
+        cnpjOrgao TEXT,
+        razaoSocialOrgao TEXT,
+        unidadeCodigo TEXT,
+        unidadeNome TEXT,
+        municipioNome TEXT,
+        ufSigla TEXT,
+        linkSistemaOrigem TEXT,
+        raw_json TEXT NOT NULL,
+        ingested_at TEXT NOT NULL
+    );
+    """)
+
+    # Índice full-text
+    conn.execute("""
+    CREATE VIRTUAL TABLE IF NOT EXISTS contratacoes_fts
+    USING fts5(
+        numeroControlePNCP,
+        objetoCompra,
+        informacaoComplementar,
+        razaoSocialOrgao,
+        unidadeNome,
+        municipioNome,
+        content='contratacoes',
+        content_rowid='rowid'
+    );
+    """)
+
+    # Triggers para manter FTS sincronizado
+    conn.executescript("""
+    CREATE TRIGGER IF NOT EXISTS contratacoes_ai AFTER INSERT ON contratacoes BEGIN
+      INSERT INTO contratacoes_fts(rowid, numeroControlePNCP, objetoCompra, informacaoComplementar, razaoSocialOrgao, unidadeNome, municipioNome)
+      VALUES (new.rowid, new.numeroControlePNCP, new.objetoCompra, new.informacaoComplementar, new.razaoSocialOrgao, new.unidadeNome, new.municipioNome);
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS contratacoes_ad AFTER DELETE ON contratacoes BEGIN
+      INSERT INTO contratacoes_fts(contratacoes_fts, rowid, numeroControlePNCP, objetoCompra, informacaoComplementar, razaoSocialOrgao, unidadeNome, municipioNome)
+      VALUES('delete', old.rowid, old.numeroControlePNCP, old.objetoCompra, old.informacaoComplementar, old.razaoSocialOrgao, old.unidadeNome, old.municipioNome);
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS contratacoes_au AFTER UPDATE ON contratacoes BEGIN
+      INSERT INTO contratacoes_fts(contratacoes_fts, rowid, numeroControlePNCP, objetoCompra, informacaoComplementar, razaoSocialOrgao, unidadeNome, municipioNome)
+      VALUES('delete', old.rowid, old.numeroControlePNCP, old.objetoCompra, old.informacaoComplementar, old.razaoSocialOrgao, old.unidadeNome, old.municipioNome);
+
+      INSERT INTO contratacoes_fts(rowid, numeroControlePNCP, objetoCompra, informacaoComplementar, razaoSocialOrgao, unidadeNome, municipioNome)
+      VALUES (new.rowid, new.numeroControlePNCP, new.objetoCompra, new.informacaoComplementar, new.razaoSocialOrgao, new.unidadeNome, new.municipioNome);
+    END;
+    """)
+
+    conn.commit()
+
+def upsert(conn: sqlite3.Connection, item: Dict[str, Any]) -> None:
+    numero = item.get("numeroControlePNCP")
+    if not numero:
+        return
+
+    orgao = item.get("orgaoEntidade") or {}
+    unidade = item.get("unidadeOrgao") or {}
+
+    row = {
+        "numeroControlePNCP": numero,
+        "anoCompra": item.get("anoCompra"),
+        "numeroCompra": item.get("numeroCompra"),
+        "processo": item.get("processo"),
+        "objetoCompra": item.get("objetoCompra"),
+        "informacaoComplementar": item.get("informacaoComplementar"),
+        "modalidadeNome": item.get("modalidadeNome"),
+        "instrumentoConvocatorioNome": item.get("tipoInstrumentoConvocatorioNome"),
+        "situacaoCompraId": item.get("situacaoCompraId"),
+        "valorTotalEstimado": item.get("valorTotalEstimado"),
+        "dataAberturaProposta": item.get("dataAberturaProposta"),
+        "dataEncerramentoProposta": item.get("dataEncerramentoProposta"),
+        "dataPublicacaoPncp": item.get("dataPublicacaoPncp"),
+        "dataAtualizacao": item.get("dataAtualizacao"),
+        "cnpjOrgao": orgao.get("cnpj"),
+        "razaoSocialOrgao": orgao.get("razaosocial"),
+        "unidadeCodigo": unidade.get("codigoUnidade"),
+        "unidadeNome": unidade.get("nomeUnidade"),
+        "municipioNome": unidade.get("municipioNome"),
+        "ufSigla": unidade.get("ufSigla"),
+        "linkSistemaOrigem": item.get("linkSistemaOrigem"),
+        "raw_json": json.dumps(item, ensure_ascii=False),
+        "ingested_at": datetime.now(TZ).isoformat(),
+    }
+
+    conn.execute("""
+    INSERT INTO contratacoes (
+        numeroControlePNCP, anoCompra, numeroCompra, processo, objetoCompra, informacaoComplementar,
+        modalidadeNome, instrumentoConvocatorioNome, situacaoCompraId, valorTotalEstimado,
+        dataAberturaProposta, dataEncerramentoProposta, dataPublicacaoPncp, dataAtualizacao,
+        cnpjOrgao, razaoSocialOrgao, unidadeCodigo, unidadeNome, municipioNome, ufSigla,
+        linkSistemaOrigem, raw_json, ingested_at
+    ) VALUES (
+        :numeroControlePNCP, :anoCompra, :numeroCompra, :processo, :objetoCompra, :informacaoComplementar,
+        :modalidadeNome, :instrumentoConvocatorioNome, :situacaoCompraId, :valorTotalEstimado,
+        :dataAberturaProposta, :dataEncerramentoProposta, :dataPublicacaoPncp, :dataAtualizacao,
+        :cnpjOrgao, :razaoSocialOrgao, :unidadeCodigo, :unidadeNome, :municipioNome, :ufSigla,
+        :linkSistemaOrigem, :raw_json, :ingested_at
+    )
+    ON CONFLICT(numeroControlePNCP) DO UPDATE SET
+        anoCompra=excluded.anoCompra,
+        numeroCompra=excluded.numeroCompra,
+        processo=excluded.processo,
+        objetoCompra=excluded.objetoCompra,
+        informacaoComplementar=excluded.informacaoComplementar,
+        modalidadeNome=excluded.modalidadeNome,
+        instrumentoConvocatorioNome=excluded.instrumentoConvocatorioNome,
+        situacaoCompraId=excluded.situacaoCompraId,
+        valorTotalEstimado=excluded.valorTotalEstimado,
+        dataAberturaProposta=excluded.dataAberturaProposta,
+        dataEncerramentoProposta=excluded.dataEncerramentoProposta,
+        dataPublicacaoPncp=excluded.dataPublicacaoPncp,
+        dataAtualizacao=excluded.dataAtualizacao,
+        cnpjOrgao=excluded.cnpjOrgao,
+        razaoSocialOrgao=excluded.razaoSocialOrgao,
+        unidadeCodigo=excluded.unidadeCodigo,
+        unidadeNome=excluded.unidadeNome,
+        municipioNome=excluded.municipioNome,
+        ufSigla=excluded.ufSigla,
+        linkSistemaOrigem=excluded.linkSistemaOrigem,
+        raw_json=excluded.raw_json,
+        ingested_at=excluded.ingested_at
+    ;
+    """, row)
+
+def run(db_path: str = "pncp_horizonte.db") -> None:
+    session = get_session()
+    filtros = Filtros()
+
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    ensure_db(conn)
+
+    count = 0
+    for item in iter_contratacoes(session, filtros):
+        upsert(conn, item)
+        count += 1
+
+    conn.commit()
+    conn.close()
+    print(f"OK: {count} registros processados.")
+
+if __name__ == "__main__":
+    run()
